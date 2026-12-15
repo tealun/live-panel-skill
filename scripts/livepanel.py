@@ -5,6 +5,14 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_TEMPLATE = ROOT / "assets" / "template.html"
 CHROME_NAMES = ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "chrome", "microsoft-edge"]
+# On macOS the browser lives inside an .app bundle, not on PATH. Homebrew's `chromium` shim on PATH launches
+# and then dies on the DevTools pipe, so real bundles are preferred over anything shutil.which() would find.
+CHROME_MAC_PATHS = [
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "/Applications/Chromium.app/Contents/MacOS/Chromium",
+    "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+    "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+]
 
 
 def find_exe(explicit, names, what):
@@ -18,6 +26,17 @@ def find_exe(explicit, names, what):
         if p:
             return p
     sys.exit(f"{what} not found on PATH (tried {', '.join(names)}); pass it explicitly")
+
+
+def find_chrome(explicit):
+    """Chrome lookup: an explicit path wins, then macOS .app bundles, then the PATH names in CHROME_NAMES."""
+    if explicit:
+        return find_exe(explicit, CHROME_NAMES, "Chrome")
+    if sys.platform == "darwin":
+        for p in CHROME_MAC_PATHS:
+            if os.path.exists(p):
+                return p
+    return find_exe(None, CHROME_NAMES, "Chrome")
 
 
 CANVAS_PRESETS = {"4:5": (1200, 1500), "3:4": (1080, 1440), "1:1": (1080, 1080)}
@@ -35,6 +54,66 @@ def load_config(path):
         return json.load(f)
 
 
+def views_html():
+    """Every assets/views/*.js (sorted, '_' prefix skipped) as inline <script> tags, so the page stays self-contained."""
+    d = ROOT / "assets" / "views"
+    if not d.is_dir():
+        return ""
+    out = []
+    for f in sorted(d.glob("*.js")):
+        if f.name.startswith("_"):
+            continue
+        out.append("<script>/* view: %s */\n%s\n</script>" % (f.name, f.read_text(encoding="utf-8").replace("</script", "<\\/script")))
+    return "\n".join(out)
+
+
+def _font_face(family, path, weight, chars, subset_ok=True):
+    """One @font-face rule with the font file inlined as a data URL. A TTF/OTF over 400 KB (a full CJK font) is
+    subset to the characters the config actually uses when fontTools is installed, so the page stays small."""
+    import base64
+    data = Path(path).read_bytes()
+    ext = Path(path).suffix.lower()
+    fmt = {".woff2": "woff2", ".woff": "woff", ".otf": "opentype"}.get(ext, "truetype")
+    if subset_ok and chars and fmt in ("truetype", "opentype") and len(data) > 400_000:
+        try:
+            import io
+            from fontTools import subset
+            opts = subset.Options(); opts.flavor = "woff"; opts.layout_features = ["*"]
+            font = subset.load_font(path, opts)
+            sub = subset.Subsetter(opts); sub.populate(text=chars); sub.subset(font)
+            buf = io.BytesIO(); subset.save_font(font, buf, opts); data, fmt = buf.getvalue(), "woff"
+            font.close()  # fontTools keeps the source open; leaked fds push render.py's Chrome pipes past fd 9, which sh cannot redirect
+        except ImportError:
+            print(f"note: fontTools not installed, embedding all of {path} ({len(data) // 1024} KB)", file=sys.stderr)
+    mime = {"woff2": "font/woff2", "woff": "font/woff", "opentype": "font/otf", "truetype": "font/ttf"}[fmt]
+    b64 = base64.b64encode(data).decode("ascii")
+    return ('@font-face{font-family:"%s";src:url(data:%s;base64,%s) format("%s");font-weight:%s;font-display:block}'
+            % (family, mime, b64, fmt, weight or "100 900"))
+
+
+def fonts_html(cfg, base_dir=None):
+    """Embed fonts as data URLs: Smiley Sans (得意黑, OFL) when theme.titleFont == "smiley", and every entry of
+    theme.fonts ([{family, src, weight?}], src relative to the config file) so a custom look (e.g. the hand-drawn
+    sketch theme) stays one self-contained page."""
+    th = cfg.get("theme") or {}
+    rules = []
+    if th.get("titleFont") == "smiley":
+        f = ROOT / "assets" / "fonts" / "SmileySans-Oblique.woff2"
+        rules.append(_font_face("Smiley Sans", str(f), None, "", subset_ok=False))
+    if th.get("fonts"):
+        chars = "".join(sorted(set(json.dumps(cfg, ensure_ascii=False)) | set(map(chr, range(32, 127))) | set("…·—–×→←↑↓✓“”‘’（）：，。、；？！「」《》")))
+        for f in th["fonts"]:
+            src = Path(f["src"])
+            if not src.is_absolute():
+                cand = [Path(base_dir or ".") / src, ROOT / "assets" / "fonts" / src]
+                src = next((c for c in cand if c.exists()), cand[0])
+            if not src.exists():
+                print(f"note: theme.fonts: {f['src']} not found, falling back to the next font in theme.font", file=sys.stderr)
+                continue
+            rules.append(_font_face(f["family"], str(src), f.get("weight"), chars))
+    return "<style>%s</style>" % "".join(rules) if rules else ""
+
+
 def build_page(config_path, out_path, template=None):
     """Write a self-contained HTML file: template with the JSON config embedded. Returns the config dict."""
     cfg = load_config(config_path)
@@ -43,7 +122,9 @@ def build_page(config_path, out_path, template=None):
     tag = f'<script id="live-config" type="application/json">{blob}</script>'
     if "<!--LIVE_CONFIG-->" not in tpl:
         sys.exit("template has no <!--LIVE_CONFIG--> placeholder")
-    Path(out_path).write_text(tpl.replace("<!--LIVE_CONFIG-->", tag), encoding="utf-8")
+    page = tpl.replace("<!--LIVE_CONFIG-->", tag)
+    page = page.replace("<!--LIVE_VIEWS-->", views_html()).replace("<!--LIVE_FONTS-->", fonts_html(cfg, Path(config_path).resolve().parent))
+    Path(out_path).write_text(page, encoding="utf-8")
     return cfg
 
 
